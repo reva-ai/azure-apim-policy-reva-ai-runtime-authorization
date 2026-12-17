@@ -1,0 +1,884 @@
+<fragment>
+	<!--
+	  Reva AI Runtime Authorization for Azure API Management - inbound fragment.
+	  Fragment id: reva-authorize. Version 2.0.0.
+
+	  Include it in the <inbound> section, after authentication:
+	      <include-fragment fragment-id="reva-authorize" />
+
+	  Asks Reva Trust Guardian whether an LLM, MCP tools/call or A2A send-message
+	  request may go through, and refuses it when policy says no. Needs the named
+	  value reva-auth-token. Optional settings, the Reva host among them (default
+	  api.reva.ai), are variables set before the include: see README.md, "Settings".
+	-->
+	<!-- 1. Work out what is being called and by whom, and build the Reva request. -->
+	<set-variable name="reva-plan" value="@{
+        var plan = new JObject();
+
+        /* ---- settings: a set-variable policy before the include changes one ---- */
+        string failOpenS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-fail-open", "false")).Trim().ToLowerInvariant();
+        string monitorS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-monitor-mode", "false")).Trim().ToLowerInvariant();
+        string denyStatusS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-deny-status", "403")).Trim();
+        string denyMessage = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-deny-message", "Blocked by Reva"));
+        string userHeader = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-user-header", "Authorization")).Trim();
+        string userClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-user-claim", "oid")).Trim();
+        string groupsClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-groups-claim", "")).Trim();
+        string promptKey = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-prompt-key", "content")).Trim();
+        string sessionKey = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-session-key", "X-Reva-Session-Id")).Trim();
+        string endpointOverride = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-endpoint", "")).Trim();
+        string forwardS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-forward-traceparent", "true")).Trim().ToLowerInvariant();
+        string summarizeS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-summarize", "true")).Trim().ToLowerInvariant();
+        string conditionalS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-conditional-allow", "false")).Trim().ToLowerInvariant();
+        string unclassifiedS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-unclassified", "skip")).Trim().ToLowerInvariant();
+        string debugS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-debug", "false")).Trim().ToLowerInvariant();
+        string timeoutS = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-timeout", "5")).Trim();
+        string host = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-host", "api.reva.ai")).Trim();
+
+        int denyStatus = 403;
+        int parsedStatus;
+        if (int.TryParse(denyStatusS, out parsedStatus) && parsedStatus >= 100 && parsedStatus <= 599) { denyStatus = parsedStatus; }
+        int timeout = 5;
+        int parsedTimeout;
+        if (int.TryParse(timeoutS, out parsedTimeout) && parsedTimeout >= 1 && parsedTimeout <= 60) { timeout = parsedTimeout; }
+        if (userHeader.Length == 0) { userHeader = "Authorization"; }
+        if (userClaim.Length == 0) { userClaim = "oid"; }
+        if (promptKey.Length == 0) { promptKey = "content"; }
+
+        var settings = new JObject();
+        settings["failOpen"] = failOpenS == "true";
+        settings["monitor"] = monitorS == "true";
+        settings["denyStatus"] = denyStatus;
+        settings["denyMessage"] = denyMessage;
+        settings["forwardTraceparent"] = forwardS != "false";
+        settings["summarize"] = summarizeS != "false";
+        settings["conditionalAllow"] = conditionalS == "true";
+        settings["debug"] = debugS == "true";
+        settings["timeout"] = timeout;
+        plan["settings"] = settings;
+
+        /* ---- Reva ---- */
+        if (host.Length == 0) { host = "api.reva.ai"; }
+        if (!Regex.IsMatch(host, "^[A-Za-z][A-Za-z0-9+.-]*://")) { host = "https://" + host; }
+        host = host.TrimEnd('/');
+        plan["evalUrl"] = host + "/pdp/ai/access/ai/evaluation";
+        plan["summarizeUrl"] = host + "/pdp/ai/access/ai/trace/summarize";
+        bool tokenMissing = Regex.Replace("{{reva-auth-token}}".Trim(), "^[Bb]earer\\s+", "").Length == 0;
+
+        /* ---- trace ---- */
+        string traceparent = context.Request.Headers.GetValueOrDefault("traceparent", "").Trim().ToLowerInvariant();
+        if (!Regex.IsMatch(traceparent, "^[0-9a-f]{2}-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$")
+            || traceparent.StartsWith("ff")
+            || traceparent.Substring(3, 32) == new string('0', 32)
+            || traceparent.Substring(36, 16) == new string('0', 16))
+        {
+            traceparent = "00-" + Guid.NewGuid().ToString("N") + "-" + Guid.NewGuid().ToString("N").Substring(0, 16) + "-01";
+        }
+        string traceId = traceparent.Substring(3, 32);
+        string requestId = context.Request.Headers.GetValueOrDefault("x-request-id", "").Trim();
+        if (requestId.Length == 0 || requestId.Length > 128) { requestId = context.RequestId.ToString(); }
+        plan["traceparent"] = traceparent;
+        plan["traceId"] = traceId;
+        plan["requestId"] = requestId;
+
+        /* ---- the request body ---- */
+        string method = (context.Request.Method ?? "").ToUpperInvariant();
+        string path = context.Request.OriginalUrl != null ? (context.Request.OriginalUrl.Path ?? "") : "";
+        JToken body = null;
+        bool hasBody = false;
+        if (context.Request.Body != null)
+        {
+            /* Read whatever the content type says: a backend that ignores it must not get an unchecked call. */
+            string bodyText = "";
+            try { bodyText = context.Request.Body.As<string>(preserveContent: true) ?? ""; } catch { bodyText = ""; }
+            hasBody = bodyText.Trim().Length > 0;
+            if (hasBody) { try { body = JToken.Parse(bodyText); } catch { body = null; } }
+        }
+        JObject b = body as JObject;
+        bool isJsonRpc = b != null && b["jsonrpc"] != null;
+        plan["jsonrpc"] = isJsonRpc;
+        plan["rpcId"] = isJsonRpc && b["id"] != null ? b["id"] : JValue.CreateNull();
+
+        var a2aSend = new Dictionary<string, bool> { { "message/send", false }, { "SendMessage", false }, { "message/stream", true }, { "SendStreamingMessage", true } };
+        string skip = null;
+        string refuse = null;
+        int refuseStatus = denyStatus;
+        string kind = null;
+        string action = null, resType = null, resId = null, prompt = "";
+        bool streaming = false;
+        bool readOutput = false;
+        var sources = new List<JObject>();
+
+        /* A JSON-RPC batch that carries a call Reva would evaluate is refused, not passed unchecked. */
+        JArray batch = body as JArray;
+        if (batch != null)
+        {
+            foreach (JToken item in batch)
+            {
+                JObject io = item as JObject;
+                string m = io != null && io["method"] != null && io["method"].Type == JTokenType.String ? (string)io["method"] : "";
+                if (m == "tools/call" || a2aSend.ContainsKey(m)) { refuse = "JSON-RPC batches are not supported"; }
+            }
+            if (refuse == null) { skip = "JSON-RPC batch without a call to evaluate"; }
+        }
+
+        string endpoint = endpointOverride;
+        if (endpoint.Length == 0 && context.Api != null && context.Api.ServiceUrl != null && !string.IsNullOrEmpty(context.Api.ServiceUrl.Host))
+        {
+            var su = context.Api.ServiceUrl;
+            string sch = (su.Scheme ?? "https").ToLowerInvariant();
+            endpoint = sch + "://" + su.Host.ToLowerInvariant();
+            if (!((sch == "https" && su.Port == 443) || (sch == "http" && su.Port == 80) || su.Port <= 0)) { endpoint += ":" + su.Port; }
+        }
+        if (endpoint.Length == 0 && context.Request.OriginalUrl != null)
+        {
+            var ou = context.Request.OriginalUrl;
+            string sch = (ou.Scheme ?? "https").ToLowerInvariant();
+            endpoint = sch + "://" + (ou.Host ?? "").ToLowerInvariant();
+            if (!((sch == "https" && ou.Port == 443) || (sch == "http" && ou.Port == 80) || ou.Port <= 0)) { endpoint += ":" + ou.Port; }
+        }
+        endpoint = endpoint.TrimEnd('/');
+
+        JObject a2aMessage = null;
+        JObject a2aRequestMeta = null;
+        if (refuse == null && skip == null)
+        {
+            if (isJsonRpc)
+            {
+                string rpcMethod = b["method"] != null && b["method"].Type == JTokenType.String ? (string)b["method"] : "";
+                JObject prms = b["params"] as JObject;
+                if (rpcMethod == "tools/call")
+                {
+                    if (method != "POST") { skip = "MCP tools/call is not a POST"; }
+                    else
+                    {
+                        kind = "mcp"; action = "invokeTool"; resType = "Tool";
+                        resId = prms != null && prms["name"] != null && prms["name"].Type == JTokenType.String ? (string)prms["name"] : "";
+                        if (resId.Length == 0) { resId = "unknown-tool"; }
+                        JObject args = prms != null ? prms["arguments"] as JObject : null;
+                        if (args != null)
+                        {
+                            var pairs = new List<string>();
+                            foreach (JProperty p in args.Properties())
+                            {
+                                pairs.Add(p.Name + "=" + (p.Value.Type == JTokenType.String ? (string)p.Value : p.Value.Type == JTokenType.Date ? p.Value.ToString(Newtonsoft.Json.Formatting.None).Trim('"') : p.Value.ToString(Newtonsoft.Json.Formatting.None)));
+                            }
+                            prompt = string.Join(", ", pairs);
+                        }
+                        if (prms != null)
+                        {
+                            var rest = new JObject();
+                            foreach (JProperty p in prms.Properties())
+                            {
+                                if (p.Name != "name" && p.Name != "arguments" && p.Name != "_meta") { rest[p.Name] = p.Value; }
+                            }
+                            sources.Add(rest);
+                            if (prms["_meta"] is JObject) { sources.Add((JObject)prms["_meta"]); }
+                            if (args != null) { sources.Add(args); }
+                        }
+                    }
+                }
+                else if (a2aSend.ContainsKey(rpcMethod))
+                {
+                    if (method != "POST") { skip = "A2A " + rpcMethod + " is not a POST"; }
+                    else
+                    {
+                        kind = "a2a"; streaming = a2aSend[rpcMethod];
+                        a2aMessage = prms != null ? prms["message"] as JObject : null;
+                        a2aRequestMeta = prms != null ? prms["metadata"] as JObject : null;
+                    }
+                }
+                else { skip = "JSON-RPC method '" + rpcMethod + "' is not evaluated"; }
+            }
+            else if (b != null && method == "POST" && (path.EndsWith("/message:send") || path.EndsWith("/message:stream")))
+            {
+                kind = "a2a"; streaming = path.EndsWith("/message:stream");
+                a2aMessage = b["message"] as JObject;
+                a2aRequestMeta = b["metadata"] as JObject;
+            }
+            else if (b != null && ((b["messages"] is JArray && ((JArray)b["messages"]).Count > 0) || (b["input"] != null && path.EndsWith("/responses"))))
+            {
+                kind = "llm"; action = "invokeModel"; resType = "Model";
+                resId = b["model"] != null && b["model"].Type == JTokenType.String ? ((string)b["model"]).Trim() : "";
+                if (resId.Length == 0)
+                {
+                    string dep;
+                    if (context.Request.MatchedParameters != null && context.Request.MatchedParameters.TryGetValue("deployment-id", out dep) && !string.IsNullOrEmpty(dep)) { resId = dep; }
+                }
+                if (resId.Length == 0)
+                {
+                    var dm = Regex.Match(path, "/deployments/([^/]+)/");
+                    if (dm.Success) { resId = dm.Groups[1].Value; }
+                }
+                if (resId.Length == 0) { resId = "unknown-model"; }
+                streaming = b["stream"] != null && b["stream"].Type == JTokenType.Boolean && (bool)b["stream"];
+                readOutput = !streaming;
+
+                /* Prompt: the newest user message that has text. Content is a string or a list of parts. */
+                JArray msgs = b["messages"] as JArray;
+                if (msgs == null && b["input"] is JArray) { msgs = (JArray)b["input"]; }
+                if (msgs == null && b["input"] != null && b["input"].Type == JTokenType.String) { prompt = (string)b["input"]; }
+                if (msgs != null)
+                {
+                    foreach (JToken mt in msgs)
+                    {
+                        JObject mo = mt as JObject;
+                        if (mo == null || mo["role"] == null || mo["role"].Type != JTokenType.String || (string)mo["role"] != "user") { continue; }
+                        string txt = "";
+                        JToken c = mo["content"];
+                        if (c != null && c.Type == JTokenType.String) { txt = (string)c; }
+                        else if (c is JArray)
+                        {
+                            var parts = new List<string>();
+                            foreach (JToken pt in (JArray)c)
+                            {
+                                JObject po = pt as JObject;
+                                if (po != null && po["text"] != null && po["text"].Type == JTokenType.String && ((string)po["text"]).Length > 0) { parts.Add((string)po["text"]); }
+                            }
+                            txt = string.Join("\n", parts);
+                        }
+                        if (txt.Length > 0) { prompt = txt; }
+                    }
+                }
+
+                /* Context: metadata, then the call settings (which win a repeated name). */
+                if (b["metadata"] is JObject) { sources.Add((JObject)b["metadata"]); }
+                var settingsPairs = new JObject();
+                foreach (JProperty p in b.Properties())
+                {
+                    if (p.Name != "model" && p.Name != "messages" && p.Name != "input" && p.Name != "tools" && p.Name != "functions" && p.Name != "metadata" && p.Name != "instructions") { settingsPairs[p.Name] = p.Value; }
+                }
+                sources.Add(settingsPairs);
+            }
+            else if (unclassifiedS == "deny" && hasBody) { refuse = "request is not a call Reva evaluates"; }
+            else { skip = "not an LLM, MCP tools/call or A2A send-message request"; }
+        }
+
+        if (kind == "a2a")
+        {
+            action = "invokeAgent"; resType = "Agent"; resId = endpoint.Length > 0 ? endpoint : "unknown-agent";
+            if (a2aMessage == null) { a2aMessage = new JObject(); }
+            var texts = new List<string>();
+            JArray parts = a2aMessage["parts"] as JArray;
+            if (parts != null)
+            {
+                foreach (JToken pt in parts)
+                {
+                    JObject po = pt as JObject;
+                    if (po == null) { continue; }
+                    if (po["text"] != null && po["text"].Type == JTokenType.String) { texts.Add((string)po["text"]); }
+                    else if (po["data"] != null && po["data"].Type != JTokenType.Null)
+                    {
+                        string enc = po["data"].ToString(Newtonsoft.Json.Formatting.None);
+                        if (Encoding.UTF8.GetByteCount(enc) > 8192)
+                        {
+                            int cut = Math.Min(enc.Length, 8192);
+                            while (cut > 0 && Encoding.UTF8.GetByteCount(enc.Substring(0, cut)) > 8192) { cut--; }
+                            if (cut > 0 && char.IsHighSurrogate(enc[cut - 1])) { cut--; }
+                            enc = enc.Substring(0, cut);
+                        }
+                        if (enc.Length > 0) { texts.Add(enc); }
+                    }
+                }
+            }
+            prompt = string.Join("\n", texts);
+            if (a2aRequestMeta != null) { sources.Add(a2aRequestMeta); }
+            if (a2aMessage["metadata"] is JObject) { sources.Add((JObject)a2aMessage["metadata"]); }
+            if (parts != null)
+            {
+                foreach (JToken pt in parts)
+                {
+                    if (pt is JObject && ((JObject)pt)["metadata"] is JObject) { sources.Add((JObject)((JObject)pt)["metadata"]); }
+                }
+            }
+        }
+        if (kind == "mcp" && endpoint.Length > 0) { plan["endpoint"] = endpoint; }
+
+        /* ---- who is calling ---- */
+        string txn = "";
+        /* draft Txn-Token first, then the legacy names, in the order Reva reads them */
+        foreach (string hn in new[] { "Txn-Token", "X-Transaction-Token", "X-REVA-TOKEN" })
+        {
+            string hv = context.Request.Headers.GetValueOrDefault(hn, "").Trim();
+            if (hv.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) { hv = hv.Substring(7).Trim(); }
+            if (hv.Length > 0) { txn = hv; break; }
+        }
+        bool firstHop = txn.Length == 0;
+
+        string jwt = context.Request.Headers.GetValueOrDefault(userHeader, "").Trim();
+        if (jwt.StartsWith("Bearer ", StringComparison.OrdinalIgnoreCase)) { jwt = jwt.Substring(7).Trim(); }
+        JObject claims = null;
+        string[] seg = jwt.Split('.');
+        if (seg.Length == 3 && seg[0].Length > 0 && seg[1].Length > 0)
+        {
+            try
+            {
+                string p64 = seg[1].Replace('-', '+').Replace('_', '/');
+                if (p64.Length % 4 == 2) { p64 += "=="; } else if (p64.Length % 4 == 3) { p64 += "="; }
+                claims = JObject.Parse(Encoding.UTF8.GetString(Convert.FromBase64String(p64)));
+            }
+            catch { claims = null; }
+        }
+        string user = "";
+        string identityProblem = null;
+        if (claims == null)
+        {
+            identityProblem = jwt.Length == 0 ? "missing " + userHeader + " bearer token" : userHeader + " bearer token is not a JWT";
+            jwt = "";
+        }
+        else
+        {
+            JToken cv = claims[userClaim];
+            if (cv == null && userClaim.Contains("."))
+            {
+                JToken cur = claims;
+                foreach (string part in userClaim.Split('.'))
+                {
+                    cur = cur is JObject ? ((JObject)cur)[part] : null;
+                    if (cur == null) { break; }
+                }
+                cv = cur;
+            }
+            if (cv != null && (cv.Type == JTokenType.String || cv.Type == JTokenType.Integer)) { user = cv.ToString().Trim(); }
+            if (user.Length == 0) { identityProblem = "jwt claim '" + userClaim + "' is empty"; }
+        }
+        var groups = new JArray();
+        if (claims != null && groupsClaim.Length > 0)
+        {
+            JToken gv = claims[groupsClaim];
+            if (gv != null && gv.Type == JTokenType.String && ((string)gv).Length > 0) { groups.Add((string)gv); }
+            if (gv is JArray)
+            {
+                foreach (JToken g in (JArray)gv) { if (g.Type == JTokenType.String && ((string)g).Length > 0) { groups.Add((string)g); } }
+            }
+        }
+        if (refuse == null && skip == null && firstHop && identityProblem != null) { refuse = identityProblem; refuseStatus = 401; }
+        if (refuse == null && skip == null && tokenMissing) { refuse = "Reva auth token is not configured"; }
+
+        /* ---- thread: the session id, on the first call of a turn only ---- */
+        string thread = "";
+        if (firstHop && skip == null && refuse == null)
+        {
+            thread = context.Request.Headers.GetValueOrDefault(sessionKey, "").Trim();
+            if (thread.Length == 0 && b != null)
+            {
+                JToken sv = b[sessionKey];
+                if (sv == null && sessionKey.Contains("."))
+                {
+                    JToken cur = b;
+                    foreach (string part in sessionKey.Split('.'))
+                    {
+                        cur = cur is JObject ? ((JObject)cur)[part] : null;
+                        if (cur == null) { break; }
+                    }
+                    sv = cur;
+                }
+                if (sv != null && (sv.Type == JTokenType.String || sv.Type == JTokenType.Integer)) { thread = sv.ToString().Trim(); }
+            }
+            if (!Regex.IsMatch(thread, "^[\\x21-\\x7e]{1,256}$")) { thread = traceId; }
+        }
+
+        plan["skip"] = skip != null;
+        if (skip != null) { plan["skipReason"] = skip; return plan; }
+
+        if (refuse != null)
+        {
+            JObject rb;
+            if (isJsonRpc)
+            {
+                rb = new JObject();
+                rb["jsonrpc"] = "2.0";
+                rb["id"] = plan["rpcId"];
+                var err = new JObject();
+                err["code"] = -32003;
+                err["message"] = denyMessage;
+                err["data"] = new JObject { { "reason", refuse } };
+                rb["error"] = err;
+            }
+            else { rb = new JObject { { "message", denyMessage }, { "reason", refuse } }; }
+            plan["refuse"] = new JObject { { "status", refuseStatus }, { "reason", refuse }, { "body", rb.ToString(Newtonsoft.Json.Formatting.None) } };
+            return plan;
+        }
+
+        /* ---- context: name/value pairs Reva accepts, the rest left out ---- */
+        var reserved = new HashSet<string> { "action", "authkey", "endpointtype", "endpointurl", "history", "issuer", "onbehalfof", "originurl", "origintype", "principal", "prompt", "promptintent", "promptkey", "resource", "rtga2a", "subject", "threadid", "hops", "messages", "conversation" };
+        var credential = new HashSet<string> { "accesstoken", "apikey", "authorization", "auth", "bearertoken", "clientsecret", "cookie", "credential", "idtoken", "oauthtoken", "password", "passwd", "privatekey", "proxyauthorization", "refreshtoken", "secret", "secretkey", "sessiontoken", "setcookie", "transactiontoken", "xapikey", "xapitoken", "xtransactiontoken", "subscriptionkey", "ocpapimsubscriptionkey" };
+        var merged = new Dictionary<string, JToken>();
+        var dropped = new List<string>();
+        foreach (JObject src in sources)
+        {
+            var objs = new List<JObject> { src };
+            var prefixes = new List<string> { null };
+            var depths = new List<int> { 1 };
+            for (int qi = 0; qi < objs.Count; qi++)
+            {
+                foreach (JProperty p in objs[qi].Properties())
+                {
+                    string name = prefixes[qi] == null ? p.Name : prefixes[qi] + "." + p.Name;
+                    JToken val = p.Value;
+                    if (val is JObject)
+                    {
+                        if (!val.HasValues) { continue; }
+                        if (depths[qi] >= 8) { dropped.Add(name + " (nested too deep)"); continue; }
+                        objs.Add((JObject)val); prefixes.Add(name); depths.Add(depths[qi] + 1);
+                        continue;
+                    }
+                    if (val is JArray && ((JArray)val).Count == 0) { continue; }
+
+                    /* the value */
+                    var items = new List<JToken>();
+                    if (val is JArray) { items.AddRange((JArray)val); } else { items.Add(val); }
+                    string why = null;
+                    string listKind = null;
+                    var outItems = new JArray();
+                    if (val is JArray && items.Count > 512) { why = "list too long"; }
+                    foreach (JToken it in items)
+                    {
+                        if (why != null) { break; }
+                        string k = null;
+                        JToken ov = null;
+                        if (it is JObject || it is JArray) { why = "list of objects or lists"; break; }
+                        switch (it.Type)
+                        {
+                            case JTokenType.String:
+                            case JTokenType.Date:
+                            case JTokenType.Guid:
+                            case JTokenType.Uri:
+                            case JTokenType.TimeSpan:
+                                string s = it.Type == JTokenType.String ? (string)it : it.ToString(Newtonsoft.Json.Formatting.None).Trim('"');
+                                if (Encoding.UTF8.GetByteCount(s) > 510) { why = "too long"; break; }
+                                string raw = s.Trim();
+                                bool cred = raw.StartsWith("bearer ", StringComparison.OrdinalIgnoreCase);
+                                string[] tp = raw.Split('.');
+                                if (!cred && tp.Length == 3 && tp[0].Length > 0 && tp[1].Length > 0)
+                                {
+                                    bool all = true;
+                                    foreach (string part in tp)
+                                    {
+                                        if (part.Length == 0) { continue; }
+                                        var pm = Regex.Match(part, "^([A-Za-z0-9_-]*)(=*)$");
+                                        int rest = pm.Success ? pm.Groups[1].Value.Length % 4 : -1;
+                                        int pad = pm.Success ? pm.Groups[2].Value.Length : -1;
+                                        bool ok = pm.Success && (pad == 0 ? rest != 1 : ((rest == 2 && pad == 2) || (rest == 3 && pad == 1)));
+                                        if (!ok) { all = false; break; }
+                                    }
+                                    cred = all;
+                                }
+                                if (!cred && tp.Length == 5)
+                                {
+                                    bool all = true;
+                                    for (int i = 0; i < 5; i++)
+                                    {
+                                        if (i == 1 && tp[i].Length == 0) { continue; }
+                                        if (tp[i].Length == 0 || !Regex.IsMatch(tp[i], "^[A-Za-z0-9_-]+$") || tp[i].Length % 4 == 1) { all = false; break; }
+                                    }
+                                    cred = all;
+                                }
+                                if (cred) { why = "looks like a credential"; break; }
+                                k = "string"; ov = new JValue(s);
+                                break;
+                            case JTokenType.Boolean:
+                                k = "boolean"; ov = new JValue((bool)it);
+                                break;
+                            case JTokenType.Integer:
+                            case JTokenType.Float:
+                                double d = (double)it;
+                                if (double.IsNaN(d) || double.IsInfinity(d) || d != Math.Floor(d)) { why = "not a whole number"; break; }
+                                if (d > 99999999999999d || d < -99999999999999d) { why = "number too large"; break; }
+                                k = "integer"; ov = new JValue((long)d);
+                                break;
+                            case JTokenType.Null:
+                            case JTokenType.Undefined:
+                                why = "null";
+                                break;
+                            default:
+                                why = "unsupported value";
+                                break;
+                        }
+                        if (why != null) { break; }
+                        if (listKind != null && listKind != k) { why = "mixed list"; break; }
+                        listKind = k;
+                        outItems.Add(ov);
+                    }
+                    if (why != null) { dropped.Add(name + " (" + why + ")"); continue; }
+
+                    /* the name */
+                    string problem = null;
+                    if (name.Length > 128) { problem = "name too long"; }
+                    else if (name.Trim().Length == 0 || name.Trim() != name) { problem = "blank name"; }
+                    else
+                    {
+                        string whole = Regex.Replace(name, "[\\x00-\\x2f\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7f]", "").ToLowerInvariant();
+                        if (reserved.Contains(whole)) { problem = "name reserved"; }
+                        else if (credential.Contains(whole)) { problem = "name looks like a credential"; }
+                        else
+                        {
+                            foreach (string segName in name.Split('.'))
+                            {
+                                if (credential.Contains(Regex.Replace(segName, "[\\x00-\\x2f\\x3a-\\x40\\x5b-\\x60\\x7b-\\x7f]", "").ToLowerInvariant())) { problem = "name looks like a credential"; break; }
+                            }
+                        }
+                    }
+                    if (problem != null) { dropped.Add(name + " (" + problem + ")"); continue; }
+                    merged[name] = val is JArray ? (JToken)outItems : outItems[0];
+                }
+            }
+        }
+        var names = new List<string>(merged.Keys);
+        names.Sort(StringComparer.Ordinal);
+        var ctx = new JObject();
+        int count = 0;
+        int size = 2;
+        foreach (string name in names)
+        {
+            string pair = new JProperty(name, merged[name]).ToString(Newtonsoft.Json.Formatting.None);
+            int added = Encoding.UTF8.GetByteCount(pair) + (count > 0 ? 1 : 0);
+            if (count < 64 && size + added <= 512) { ctx[name] = merged[name]; count++; size += added; }
+            else { dropped.Add(name + " (does not fit)"); }
+        }
+
+        /* ---- the evaluation request ---- */
+        if (prompt.Length == 0) { prompt = action + " " + resId; }
+        if (Encoding.UTF8.GetByteCount(prompt) > 12000)
+        {
+            int cut = Math.Min(prompt.Length, 12000);
+            while (cut > 0 && Encoding.UTF8.GetByteCount(prompt.Substring(0, cut)) > 12000) { cut--; }
+            if (cut > 0 && char.IsHighSurrogate(prompt[cut - 1])) { cut--; }
+            prompt = prompt.Substring(0, cut);
+        }
+        var resource = new JObject { { "type", resType }, { "id", resId } };
+        if (kind != "llm" && endpoint.Length > 0) { resource["endpoint"] = endpoint; }
+        var transmission = new JObject();
+        transmission["promptKey"] = promptKey;
+        transmission[promptKey] = prompt;
+        transmission["role"] = firstHop ? "user" : "agent";
+        transmission["contentType"] = "text/plain";
+        var rtg = new JObject();
+        rtg["action"] = new JObject { { "name", action } };
+        rtg["resource"] = resource;
+        rtg["transmission"] = transmission;
+        if (firstHop)
+        {
+            rtg["subject"] = new JObject { { "type", "User" }, { "id", user } };
+            rtg["principal"] = new JObject { { "type", "User" }, { "id", user } };
+            rtg["threadId"] = thread;
+            rtg["session"] = new JObject { { "id", thread } };
+            if (groups.Count > 0)
+            {
+                var parents = new JArray();
+                foreach (JToken g in groups) { parents.Add(new JObject { { "type", "UserGroup" }, { "id", g } }); }
+                var ent = new JObject();
+                ent["uid"] = new JObject { { "type", "User" }, { "id", user } };
+                ent["parents"] = parents;
+                rtg["entities"] = new JArray(ent);
+            }
+        }
+        var req = new JObject();
+        req[promptKey] = prompt;
+        req["rtg/a2a"] = rtg;
+        plan["bodyNoContext"] = req.ToString(Newtonsoft.Json.Formatting.None);
+        plan["hasContext"] = count > 0;
+        if (count > 0) { rtg["context"] = ctx; }
+        plan["body"] = req.ToString(Newtonsoft.Json.Formatting.None);
+
+        string approval = context.Request.Headers.GetValueOrDefault("X-Reva-Approval-Token", "").Trim();
+        plan["kind"] = kind;
+        plan["action"] = action;
+        plan["resourceType"] = resType;
+        plan["resourceId"] = resId;
+        plan["streaming"] = streaming;
+        plan["readOutput"] = readOutput;
+        plan["firstHop"] = firstHop;
+        plan["user"] = user;
+        plan["userJwt"] = jwt;
+        plan["txn"] = txn;
+        plan["thread"] = thread;
+        plan["approval"] = approval;
+        plan["contextDropped"] = new JArray(dropped.Take(20));
+        return plan;
+    }" />
+	<choose>
+		<!-- 2. Refused before Reva is asked: no user identity, a JSON-RPC batch, or no auth token. -->
+		<when condition="@(((JObject)context.Variables["reva-plan"])["refuse"] != null)">
+			<trace source="reva-ai-runtime-authorization" severity="information">
+				<message>@("refused before evaluation: " + (string)((JObject)context.Variables["reva-plan"])["refuse"]["reason"])</message>
+			</trace>
+			<return-response>
+				<set-status code="@((int)((JObject)context.Variables["reva-plan"])["refuse"]["status"])" reason="@((int)((JObject)context.Variables["reva-plan"])["refuse"]["status"] == 401 ? "Unauthorized" : "Forbidden")" />
+				<set-header name="Content-Type" exists-action="override">
+					<value>application/json</value>
+				</set-header>
+				<set-body>@((string)((JObject)context.Variables["reva-plan"])["refuse"]["body"])</set-body>
+			</return-response>
+		</when>
+		<!-- 3. A call Reva evaluates. -->
+		<when condition="@(!(bool)((JObject)context.Variables["reva-plan"])["skip"])">
+			<set-variable name="reva-rtg" value="@(new JObject { { "transportFails", 0 }, { "noContext", false }, { "attempts", 0 }, { "retry", false } })" />
+			<retry condition="@((bool)((JObject)context.Variables["reva-rtg"])["retry"])" count="4" interval="1" first-fast-retry="true">
+				<send-request mode="new" response-variable-name="reva-rtg-response" timeout="@((int)((JObject)context.Variables["reva-plan"])["settings"]["timeout"])" ignore-error="true">
+					<set-url>@((string)((JObject)context.Variables["reva-plan"])["evalUrl"])</set-url>
+					<set-method>POST</set-method>
+					<set-header name="Content-Type" exists-action="override">
+						<value>application/json</value>
+					</set-header>
+					<set-header name="X-API-Token" exists-action="override">
+						<value>@("Bearer " + Regex.Replace("{{reva-auth-token}}".Trim(), "^[Bb]earer\\s+", ""))</value>
+					</set-header>
+					<set-header name="X-Reva-Token-Request" exists-action="override">
+						<value>transaction</value>
+					</set-header>
+					<set-header name="traceparent" exists-action="override">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["traceparent"])</value>
+					</set-header>
+					<set-header name="x-ms-correlation-id" exists-action="override">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["requestId"])</value>
+					</set-header>
+					<set-header name="User-Agent" exists-action="override">
+						<value>reva-azure-apim/2.0.0</value>
+					</set-header>
+					<!-- Optional headers: "delete" leaves the header out of the request. -->
+					<set-header name="Authorization" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["userJwt"]).Length > 0 ? "override" : "delete")">
+						<value>@("Bearer " + (string)((JObject)context.Variables["reva-plan"])["userJwt"])</value>
+					</set-header>
+					<set-header name="Txn-Token" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["txn"]).Length > 0 ? "override" : "delete")">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["txn"])</value>
+					</set-header>
+					<set-header name="X-Reva-Thread-Id" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["thread"]).Length > 0 ? "override" : "delete")">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["thread"])</value>
+					</set-header>
+					<set-header name="X-Reva-Approval-Token" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["approval"]).Length > 0 ? "override" : "delete")">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["approval"])</value>
+					</set-header>
+					<set-body>@((bool)((JObject)context.Variables["reva-rtg"])["noContext"] ? (string)((JObject)context.Variables["reva-plan"])["bodyNoContext"] : (string)((JObject)context.Variables["reva-plan"])["body"])</set-body>
+				</send-request>
+				<!-- 4. Read the answer: allow, deny, or no decision. Asks for one more attempt when worth it. -->
+				<set-variable name="reva-rtg" value="@{
+                    var plan = (JObject)context.Variables["reva-plan"];
+                    var prev = (JObject)context.Variables["reva-rtg"];
+                    var settings = (JObject)plan["settings"];
+                    int fails = (int)prev["transportFails"];
+                    bool noContext = (bool)prev["noContext"];
+                    var st = new JObject();
+                    st["transportFails"] = fails;
+                    st["noContext"] = noContext;
+                    st["attempts"] = (int)prev["attempts"] + 1;
+                    st["retry"] = false;
+
+                    var resp = context.Variables.GetValueOrDefault<IResponse>("reva-rtg-response", null);
+                    string outcome;
+                    string reason = "";
+                    string errorType = "";
+                    string token = "";
+                    JObject approval = null;
+                    int status = 0;
+                    if (resp == null)
+                    {
+                        /* Transport error or timeout: up to two more attempts. */
+                        fails++;
+                        st["transportFails"] = fails;
+                        if (fails <= 2) { st["retry"] = true; return st; }
+                        outcome = "none";
+                        reason = "Reva did not answer";
+                    }
+                    else
+                    {
+                        status = resp.StatusCode;
+                        string text = "";
+                        try { text = resp.Body != null ? (resp.Body.As<string>(preserveContent: true) ?? "") : ""; } catch { text = ""; }
+                        JObject j = null;
+                        try { j = JObject.Parse(text); } catch { j = null; }
+
+                        /* Reva refused the context: once more without it. */
+                        if (status == 400 && !noContext && (bool)plan["hasContext"])
+                        {
+                            st["noContext"] = true;
+                            st["retry"] = true;
+                            return st;
+                        }
+
+                        if (j != null)
+                        {
+                            if (j["error_type"] != null && j["error_type"].Type == JTokenType.String) { errorType = (string)j["error_type"]; }
+                            if (j["token"] != null && j["token"].Type == JTokenType.String) { token = ((string)j["token"]).Trim(); }
+                            JObject jc = j["context"] as JObject;
+                            if (jc != null && jc["reason"] != null && jc["reason"].Type == JTokenType.String) { reason = (string)jc["reason"]; }
+                            else if (j["reason"] != null && j["reason"].Type == JTokenType.String) { reason = (string)j["reason"]; }
+                            JArray obligations = jc != null ? jc["obligations"] as JArray : null;
+                            if (obligations != null)
+                            {
+                                foreach (JToken ot in obligations)
+                                {
+                                    JObject ob = ot as JObject;
+                                    if (ob == null || ob["approvable"] == null || ob["approvable"].Type != JTokenType.Boolean || !(bool)ob["approvable"]) { continue; }
+                                    JObject hitl = ob["hitl"] as JObject;
+                                    if (hitl == null || hitl["approval_token"] == null || hitl["approval_token"].Type != JTokenType.String || ((string)hitl["approval_token"]).Length == 0) { continue; }
+                                    approval = new JObject();
+                                    approval["approval_token"] = (string)hitl["approval_token"];
+                                    approval["token_id"] = hitl["token_id"] != null ? hitl["token_id"] : JValue.CreateNull();
+                                    approval["expires_at"] = hitl["expires_at"] != null ? hitl["expires_at"] : JValue.CreateNull();
+                                    JToken ask = ob["ask_details"];
+                                    string askReason = "";
+                                    if (ask != null && ask.Type == JTokenType.String) { askReason = ((string)ask).Trim(); }
+                                    else if (ask is JObject && ((JObject)ask)["reason"] != null && ((JObject)ask)["reason"].Type == JTokenType.String) { askReason = ((string)((JObject)ask)["reason"]).Trim(); }
+                                    if (askReason.Length == 0 && ob["id"] != null && ob["id"].Type == JTokenType.String) { askReason = (string)ob["id"]; }
+                                    if (askReason.Length > 0) { approval["reason"] = askReason; }
+                                    break;
+                                }
+                            }
+                        }
+
+                        if (status >= 200 && status < 300)
+                        {
+                            JToken dec = j != null ? j["decision"] : null;
+                            bool decTrue = dec != null && dec.Type == JTokenType.Boolean && (bool)dec;
+                            bool decFalse = dec != null && dec.Type == JTokenType.Boolean && !(bool)dec;
+                            JObject gr = j != null ? j["guardrails"] as JObject : null;
+                            bool conditional = gr != null && gr["outcome"] != null && gr["outcome"].Type == JTokenType.String && (string)gr["outcome"] == "conditional_allow";
+                            if (j == null) { outcome = "none"; reason = "unreadable " + status + " response"; }
+                            else if (decFalse) { outcome = "deny"; }
+                            else if (conditional && approval == null)
+                            {
+                                outcome = "conditional";
+                                if (gr["reason"] != null && gr["reason"].Type == JTokenType.String) { reason = (string)gr["reason"]; }
+                                if (reason.Length == 0) { reason = "conditional allow"; }
+                            }
+                            else if (conditional) { outcome = "deny"; }
+                            else if (decTrue) { outcome = "allow"; }
+                            else { outcome = "deny"; if (reason.Length == 0) { reason = "no allow decision in the response"; } }
+                        }
+                        else if (status == 403)
+                        {
+                            if (j != null && (j["decision"] != null || errorType.Length > 0)) { outcome = "deny"; }
+                            else { outcome = "none"; if (reason.Length == 0) { reason = "HTTP 403 without a decision"; } }
+                        }
+                        else if (status == 401 && (errorType == "USER_NOT_FOUND" || errorType == "USER_DISABLED")) { outcome = "deny"; }
+                        else if (status == 401 || status == 404 || status == 408 || status == 413 || status == 424 || status == 425 || status == 429 || status >= 500) { outcome = "none"; }
+                        else { outcome = "rejected"; }
+                    }
+                    if (reason.Length > 300) { reason = reason.Substring(0, 300); }
+
+                    /* Enforce. */
+                    bool monitor = (bool)settings["monitor"];
+                    string verdict;
+                    string note = "";
+                    if (outcome == "allow") { verdict = "pass"; }
+                    else if (outcome == "conditional" && (bool)settings["conditionalAllow"]) { verdict = "pass"; note = "conditional allow"; }
+                    else if (outcome == "deny" || outcome == "conditional")
+                    {
+                        if (monitor) { verdict = "pass"; note = "monitor mode: would deny"; }
+                        else { verdict = "deny"; }
+                    }
+                    else if (outcome == "none" && (bool)settings["failOpen"]) { verdict = "pass"; note = "fail open: no decision"; }
+                    else { verdict = "deny"; }
+
+                    string clientReason;
+                    if (outcome == "deny" || outcome == "conditional") { clientReason = reason.Length > 0 ? reason : "authorization denied by policy"; }
+                    else if (outcome == "rejected") { clientReason = "authorization request rejected"; }
+                    else { clientReason = "authorization service unavailable"; }
+
+                    st["outcome"] = outcome;
+                    st["verdict"] = verdict;
+                    st["status"] = status;
+                    st["errorType"] = errorType;
+                    st["reason"] = reason;
+                    st["note"] = note;
+                    st["token"] = verdict == "pass" ? token : "";
+                    st["approvalToken"] = approval != null ? (string)approval["approval_token"] : "";
+                    st["approvalMessage"] = approval != null && approval["reason"] != null ? Regex.Replace((string)approval["reason"], "[^\\x20-\\x7e]", " ") : "";
+
+                    if (verdict == "deny")
+                    {
+                        var data = new JObject();
+                        data["reason"] = clientReason;
+                        if (approval != null)
+                        {
+                            data["approval_required"] = true;
+                            data["approval_token"] = approval["approval_token"];
+                            data["token_id"] = approval["token_id"];
+                            data["expires_at"] = approval["expires_at"];
+                            data["action"] = plan["action"];
+                            data["resource"] = (string)plan["resourceType"] + "::" + (string)plan["resourceId"];
+                            if (approval["reason"] != null) { data["ask_reason"] = approval["reason"]; }
+                        }
+                        JObject db;
+                        string message = (string)settings["denyMessage"];
+                        if ((bool)plan["jsonrpc"])
+                        {
+                            db = new JObject();
+                            db["jsonrpc"] = "2.0";
+                            db["id"] = plan["rpcId"];
+                            var err = new JObject();
+                            err["code"] = -32003;
+                            err["message"] = message;
+                            err["data"] = data;
+                            db["error"] = err;
+                        }
+                        else
+                        {
+                            db = new JObject();
+                            db["message"] = message;
+                            foreach (JProperty p in data.Properties()) { db[p.Name] = p.Value; }
+                        }
+                        st["denyBody"] = db.ToString(Newtonsoft.Json.Formatting.None);
+                    }
+                    return st;
+                }" />
+			</retry>
+			<trace source="reva-ai-runtime-authorization" severity="information">
+				<message>@{
+                    var plan = (JObject)context.Variables["reva-plan"];
+                    var st = (JObject)context.Variables["reva-rtg"];
+                    return "decision " + (string)st["verdict"] + " (" + (string)st["outcome"] + ", HTTP " + (int)st["status"] + ", attempts " + (int)st["attempts"] + ") "
+                        + (string)plan["action"] + " " + (string)plan["resourceType"] + "::" + (string)plan["resourceId"]
+                        + " trace " + (string)plan["traceId"]
+                        + (((string)st["note"]).Length > 0 ? " - " + (string)st["note"] : "");
+                }</message>
+			</trace>
+			<choose>
+				<when condition="@((bool)((JObject)context.Variables["reva-plan"])["settings"]["debug"])">
+					<trace source="reva-ai-runtime-authorization" severity="verbose">
+						<message>@("reva request " + (string)((JObject)context.Variables["reva-plan"])[(bool)((JObject)context.Variables["reva-rtg"])["noContext"] ? "bodyNoContext" : "body"] + " context left out: " + ((JObject)context.Variables["reva-plan"])["contextDropped"].ToString(Newtonsoft.Json.Formatting.None) + " reason: " + (string)((JObject)context.Variables["reva-rtg"])["reason"])</message>
+					</trace>
+				</when>
+			</choose>
+			<choose>
+				<!-- 5. Denied, or no verdict at all. -->
+				<when condition="@((string)((JObject)context.Variables["reva-rtg"])["verdict"] != "pass")">
+					<return-response>
+						<set-status code="@((int)((JObject)context.Variables["reva-plan"])["settings"]["denyStatus"])" reason="Forbidden" />
+						<set-header name="Content-Type" exists-action="override">
+							<value>application/json</value>
+						</set-header>
+						<set-header name="X-Reva-Approval-Token" exists-action="@(((string)((JObject)context.Variables["reva-rtg"])["approvalToken"]).Length > 0 ? "override" : "delete")">
+							<value>@((string)((JObject)context.Variables["reva-rtg"])["approvalToken"])</value>
+						</set-header>
+						<set-header name="X-Reva-Approval-Message" exists-action="@(((string)((JObject)context.Variables["reva-rtg"])["approvalMessage"]).Length > 0 ? "override" : "delete")">
+							<value>@((string)((JObject)context.Variables["reva-rtg"])["approvalMessage"])</value>
+						</set-header>
+						<set-body>@((string)((JObject)context.Variables["reva-rtg"])["denyBody"] ?? "{\"message\":\"Blocked by Reva\",\"reason\":\"authorization service unavailable\"}")</set-body>
+					</return-response>
+				</when>
+			</choose>
+			<!-- 6. Allowed: hand the transaction token (draft Txn-Token, and the legacy
+			     X-REVA-TOKEN for agents that only read that) and the trace on to the backend.
+			     reva-summarize also returns the token to the caller. -->
+			<choose>
+				<when condition="@(((string)((JObject)context.Variables["reva-rtg"])["token"]).Length > 0)">
+					<set-header name="Txn-Token" exists-action="override">
+						<value>@((string)((JObject)context.Variables["reva-rtg"])["token"])</value>
+					</set-header>
+					<set-header name="X-REVA-TOKEN" exists-action="override">
+						<value>@((string)((JObject)context.Variables["reva-rtg"])["token"])</value>
+					</set-header>
+				</when>
+			</choose>
+			<choose>
+				<when condition="@((bool)((JObject)context.Variables["reva-plan"])["settings"]["forwardTraceparent"])">
+					<set-header name="traceparent" exists-action="override">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["traceparent"])</value>
+					</set-header>
+				</when>
+			</choose>
+			<set-header name="X-Reva-Approval-Token" exists-action="delete" />
+		</when>
+	</choose>
+</fragment>

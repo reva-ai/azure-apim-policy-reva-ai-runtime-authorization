@@ -1,0 +1,48 @@
+# Changelog
+
+## 2.0.0
+
+- Sets the version to 2.0.0. The fragments behave as in 1.1.0; only the version
+  in the fragment comments, the `User-Agent` sent to Reva and the Bicep
+  descriptions changes.
+
+## 1.1.0
+
+- Uses the draft `Txn-Token` header for the transaction token, as the Kong
+  policy (2.3.2), the LiteLLM guardrail and the AgentCore interceptor do. An
+  inbound token is read from `Txn-Token`, then `X-Transaction-Token`, then
+  `X-REVA-TOKEN`, the order Reva reads them in, and is sent to Reva as
+  `Txn-Token`. On an allow the token Reva issued is set on the backend request
+  as `Txn-Token` and `X-REVA-TOKEN`; `X-Transaction-Token` is no longer set.
+- `reva-summarize` also returns that token to the caller as `Txn-Token` and
+  `X-REVA-TOKEN` on the response, as the Kong policy does.
+
+## 1.0.0
+
+First release of Reva AI Runtime Authorization for Azure API Management (classic
+and v2 tiers). Two policy fragments and one named value:
+
+- `reva-authorize` (inbound) asks Reva whether an LLM call, an MCP `tools/call`
+  or an A2A send-message request may go through, and refuses it when policy says
+  no. Speaks the same contract as the Kong AI Gateway policy and the LiteLLM
+  guardrail, so one Reva tenant and one set of policies serve all three.
+- `reva-summarize` (outbound) tells Reva that a turn is complete.
+- `deploy/main.bicep` creates the named value `reva-auth-token` (secret or from
+  Key Vault) and both fragments. The Reva host is an optional setting,
+  `reva-host`, defaulting to `api.reva.ai`.
+
+Differences from the Kong policy:
+
+- The user claim defaults to `oid`, the Entra object id Reva's Entra connector
+  keys users by. Kong defaults to `sub`.
+- A first call with no session id uses the trace id as its thread, so every
+  first call names a thread.
+- A JSON-RPC batch that carries a `tools/call` or A2A send-message is refused
+  rather than passed unchecked.
+- A request body is read whatever its `Content-Type` says.
+- Human approval: a deny that carries an approvable obligation returns the
+  approval token, and a retry with `X-Reva-Approval-Token` is forwarded to
+  Reva, as in the AgentCore Gateway interceptor.
+- Groups can be sent as `UserGroup` parents (`reva-groups-claim`).
+- The model of an Azure OpenAI call comes from the deployment in the path
+  when the body names none.

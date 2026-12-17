@@ -1,0 +1,39 @@
+<!--
+  A product (or API) that holds MCP servers and A2A agent APIs.
+
+  Reva names a tool <mcp server>/<tool> and finds the server from the call's
+  endpoint, which defaults to the API's backend URL (scheme://host[:port]).
+  An MCP server that API Management exports from a REST API has no backend of
+  its own to point at, so set reva-endpoint at that server's scope to the
+  endpoint Reva knows it by.
+
+  Do not put this in an MCP server's own policy document if Agent 365 manages
+  that server: Agent 365 writes its own policies there. Use the product or
+  All APIs scope instead.
+-->
+<policies>
+	<inbound>
+		<base />
+		<validate-azure-ad-token tenant-id="00000000-0000-0000-0000-000000000000" header-name="Authorization" failed-validation-httpcode="401">
+			<audiences>
+				<audience>api://contoso-mcp</audience>
+			</audiences>
+		</validate-azure-ad-token>
+		<!-- Optional settings, all shown with their defaults except where noted. -->
+		<set-variable name="reva-user-claim" value="oid" />
+		<set-variable name="reva-groups-claim" value="groups" /><!-- default: none -->
+		<set-variable name="reva-endpoint" value="https://tickets-mcp.contoso.com" /><!-- default: the backend URL -->
+		<set-variable name="reva-unclassified" value="deny" /><!-- default: skip -->
+		<include-fragment fragment-id="reva-authorize" />
+	</inbound>
+	<backend>
+		<base />
+	</backend>
+	<outbound>
+		<base />
+		<include-fragment fragment-id="reva-summarize" />
+	</outbound>
+	<on-error>
+		<base />
+	</on-error>
+</policies>

@@ -1,0 +1,144 @@
+<fragment>
+	<!--
+	  Reva AI Runtime Authorization for Azure API Management - outbound fragment.
+	  Fragment id: reva-summarize. Version 2.0.0.
+
+	  Include it in the <outbound> section of the same scope as reva-authorize:
+	      <include-fragment fragment-id="reva-summarize" />
+
+	  Returns the transaction token Reva issued on an allow to the caller, as
+	  Txn-Token and X-REVA-TOKEN, so an agent that called a model or an MCP server
+	  can send it on its next call.
+
+	  Tells Reva that the turn a call started is complete, so Reva can summarize it
+	  for later turns of the same thread. Best-effort and fire-and-forget: it never
+	  changes or delays the response. Only the first call of a turn (one without a
+	  transaction token) reports.
+
+	  The answer text is sent only for a model call that did not ask to stream. The
+	  response body of an MCP, A2A or streamed call is never read, because reading
+	  it makes API Management buffer the response.
+	-->
+	<choose>
+		<when condition="@{
+            var plan = context.Variables.GetValueOrDefault<JObject>("reva-plan", null);
+            var st = context.Variables.GetValueOrDefault<JObject>("reva-rtg", null);
+            return plan != null && st != null
+                && plan["skip"] != null && !(bool)plan["skip"]
+                && plan["refuse"] == null
+                && (bool)plan["firstHop"]
+                && (bool)plan["settings"]["summarize"]
+                && st["verdict"] != null && (string)st["verdict"] == "pass";
+        }">
+			<send-one-way-request mode="new" timeout="5">
+				<set-url>@((string)((JObject)context.Variables["reva-plan"])["summarizeUrl"])</set-url>
+				<set-method>POST</set-method>
+				<set-header name="Content-Type" exists-action="override">
+					<value>application/json</value>
+				</set-header>
+				<set-header name="Authorization" exists-action="override">
+					<value>@("Bearer " + Regex.Replace("{{reva-auth-token}}".Trim(), "^[Bb]earer\\s+", ""))</value>
+				</set-header>
+				<set-header name="X-API-Origin-App" exists-action="override">
+					<value>AZURE-APIM</value>
+				</set-header>
+				<set-header name="X-Reva-Thread-Id" exists-action="override">
+					<value>@((string)((JObject)context.Variables["reva-plan"])["thread"])</value>
+				</set-header>
+				<set-header name="User-Agent" exists-action="override">
+					<value>reva-azure-apim/2.0.0</value>
+				</set-header>
+				<set-body>@{
+                    var plan = (JObject)context.Variables["reva-plan"];
+                    var req = new JObject();
+                    req["trace_id"] = (string)plan["traceId"];
+                    req["thread_id"] = (string)plan["thread"];
+
+                    /* The answer of a non-streamed model call, when the backend sent JSON. */
+                    string output = "";
+                    string ctype = context.Response.Headers.GetValueOrDefault("Content-Type", "").ToLowerInvariant();
+                    if ((bool)plan["readOutput"] && context.Response.StatusCode >= 200 && context.Response.StatusCode < 300
+                        && ctype.Contains("json") && context.Response.Body != null)
+                    {
+                        string raw = "";
+                        try { raw = context.Response.Body.As<string>(preserveContent: true) ?? ""; } catch { raw = ""; }
+                        JObject j = null;
+                        try { j = JObject.Parse(raw); } catch { j = null; }
+                        if (j != null)
+                        {
+                            /* OpenAI and Azure OpenAI chat completions: content is a string or a list of parts. */
+                            JArray choices = j["choices"] as JArray;
+                            if (choices != null && choices.Count > 0 && choices[0] is JObject)
+                            {
+                                JObject first = (JObject)choices[0];
+                                JObject msg = first["message"] as JObject;
+                                if (msg != null && msg["content"] != null && msg["content"].Type == JTokenType.String) { output = (string)msg["content"]; }
+                                else if (msg != null && msg["content"] is JArray)
+                                {
+                                    var parts = new List<string>();
+                                    foreach (JToken pt in (JArray)msg["content"])
+                                    {
+                                        if (pt is JObject && ((JObject)pt)["text"] != null && ((JObject)pt)["text"].Type == JTokenType.String) { parts.Add((string)((JObject)pt)["text"]); }
+                                    }
+                                    output = string.Join("\n", parts);
+                                }
+                                if (output.Length == 0 && first["text"] != null && first["text"].Type == JTokenType.String) { output = (string)first["text"]; }
+                            }
+                            /* Responses API. */
+                            if (output.Length == 0 && j["output_text"] != null && j["output_text"].Type == JTokenType.String) { output = (string)j["output_text"]; }
+                            if (output.Length == 0 && j["output"] is JArray)
+                            {
+                                var parts = new List<string>();
+                                foreach (JToken item in (JArray)j["output"])
+                                {
+                                    JArray content = item is JObject ? ((JObject)item)["content"] as JArray : null;
+                                    if (content == null) { continue; }
+                                    foreach (JToken pt in content)
+                                    {
+                                        if (pt is JObject && ((JObject)pt)["text"] != null && ((JObject)pt)["text"].Type == JTokenType.String) { parts.Add((string)((JObject)pt)["text"]); }
+                                    }
+                                }
+                                output = string.Join("\n", parts);
+                            }
+                            /* Anthropic Messages. */
+                            if (output.Length == 0 && j["content"] is JArray)
+                            {
+                                var parts = new List<string>();
+                                foreach (JToken pt in (JArray)j["content"])
+                                {
+                                    if (pt is JObject && ((JObject)pt)["text"] != null && ((JObject)pt)["text"].Type == JTokenType.String) { parts.Add((string)((JObject)pt)["text"]); }
+                                }
+                                output = string.Join("\n", parts);
+                            }
+                        }
+                        output = output.Trim();
+                        if (output.Length == 0) { output = raw.Trim(); }
+                        if (Encoding.UTF8.GetByteCount(output) > 16384)
+                        {
+                            int cut = Math.Min(output.Length, 16384);
+                            while (cut > 0 && Encoding.UTF8.GetByteCount(output.Substring(0, cut)) > 16384) { cut--; }
+                            if (cut > 0 && char.IsHighSurrogate(output[cut - 1])) { cut--; }
+                            output = output.Substring(0, cut);
+                        }
+                    }
+                    if (output.Length > 0) { req["output"] = output; }
+                    return req.ToString(Newtonsoft.Json.Formatting.None);
+                }</set-body>
+			</send-one-way-request>
+		</when>
+	</choose>
+	<!-- The transaction token, for the caller's next call. -->
+	<choose>
+		<when condition="@{
+            var st = context.Variables.GetValueOrDefault<JObject>("reva-rtg", null);
+            return st != null && st["token"] != null && st["token"].Type == JTokenType.String && ((string)st["token"]).Length > 0;
+        }">
+			<set-header name="Txn-Token" exists-action="override">
+				<value>@((string)((JObject)context.Variables["reva-rtg"])["token"])</value>
+			</set-header>
+			<set-header name="X-REVA-TOKEN" exists-action="override">
+				<value>@((string)((JObject)context.Variables["reva-rtg"])["token"])</value>
+			</set-header>
+		</when>
+	</choose>
+</fragment>

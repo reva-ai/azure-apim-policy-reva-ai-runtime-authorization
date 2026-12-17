@@ -1,0 +1,29 @@
+<!--
+  All APIs (global) scope: every API on the instance is checked.
+  Calls that are not an LLM, MCP tools/call or A2A send-message request pass
+  through unchecked unless reva-unclassified is "deny".
+-->
+<policies>
+	<inbound>
+		<!-- Authenticate first: the policy reads the user from the JWT but does not verify it. -->
+		<validate-azure-ad-token tenant-id="00000000-0000-0000-0000-000000000000" header-name="Authorization" failed-validation-httpcode="401">
+			<audiences>
+				<audience>api://contoso-agents</audience>
+			</audiences>
+		</validate-azure-ad-token>
+		<!-- Report only, block nothing, while you check the decision log. Remove to enforce. -->
+		<set-variable name="reva-monitor-mode" value="true" />
+		<include-fragment fragment-id="reva-authorize" />
+		<base />
+	</inbound>
+	<backend>
+		<base />
+	</backend>
+	<outbound>
+		<base />
+		<include-fragment fragment-id="reva-summarize" />
+	</outbound>
+	<on-error>
+		<base />
+	</on-error>
+</policies>
