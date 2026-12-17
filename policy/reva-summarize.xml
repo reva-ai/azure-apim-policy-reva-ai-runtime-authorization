@@ -1,7 +1,7 @@
 <fragment>
 	<!--
 	  Reva AI Runtime Authorization for Azure API Management - outbound fragment.
-	  Fragment id: reva-summarize. Version 2.0.0.
+	  Fragment id: reva-summarize. Version 2.1.0.
 
 	  Include it in the <outbound> section of the same scope as reva-authorize:
 	      <include-fragment fragment-id="reva-summarize" />
@@ -46,7 +46,7 @@
 					<value>@((string)((JObject)context.Variables["reva-plan"])["thread"])</value>
 				</set-header>
 				<set-header name="User-Agent" exists-action="override">
-					<value>reva-azure-apim/2.0.0</value>
+					<value>reva-azure-apim/2.1.0</value>
 				</set-header>
 				<set-body>@{
                     var plan = (JObject)context.Variables["reva-plan"];

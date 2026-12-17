@@ -21,6 +21,8 @@
 		</validate-azure-ad-token>
 		<!-- Optional settings, all shown with their defaults except where noted. -->
 		<set-variable name="reva-user-claim" value="oid" />
+		<set-variable name="reva-actor-claim" value="act.sub" />
+		<!-- Only where every caller is an agent: <set-variable name="reva-actor-client-claim" value="azp" /> (default: none) -->
 		<set-variable name="reva-groups-claim" value="groups" /><!-- default: none -->
 		<set-variable name="reva-endpoint" value="https://tickets-mcp.contoso.com" /><!-- default: the backend URL -->
 		<set-variable name="reva-unclassified" value="deny" /><!-- default: skip -->

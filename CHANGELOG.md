@@ -1,5 +1,21 @@
 # Changelog
 
+## 2.1.0
+
+- Names the agent acting for the user on the first call of a turn. When the
+  user's JWT has a value at `reva-actor-claim` (default `act.sub`, the current
+  actor of an OAuth token exchange token; with nested `act` it is the outermost),
+  the policy sends that agent as the subject (type `Agent`) and the user as the
+  principal, and records the call as the agent's (`transmission.role` `agent`)
+  rather than the user's, as the Kong policy (2.4.0) does, so a Reva policy can
+  treat a user and the user's agent differently. A token that names no agent is
+  evaluated as before: the user is both subject and principal. A later hop is
+  unchanged. It applies to model, MCP and A2A calls alike.
+- Adds `reva-actor-client-claim` (unset by default). When set, for example to
+  `azp` or `client_id`, its value names the agent when the token has no `act`,
+  unless it equals the user. Set it only on a route whose callers are all agents.
+- The agent is read from the user's JWT only, never from the request body.
+
 ## 2.0.0
 
 - Sets the version to 2.0.0. The fragments behave as in 1.1.0; only the version
