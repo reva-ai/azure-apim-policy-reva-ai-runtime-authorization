@@ -1,7 +1,7 @@
 <fragment>
 	<!--
 	  Reva AI Runtime Authorization for Azure API Management - inbound fragment.
-	  Fragment id: reva-authorize. Version 2.0.0.
+	  Fragment id: reva-authorize. Version 2.1.0.
 
 	  Include it in the <inbound> section, after authentication:
 	      <include-fragment fragment-id="reva-authorize" />
@@ -10,6 +10,11 @@
 	  request may go through, and refuses it when policy says no. Needs the named
 	  value reva-auth-token. Optional settings, the Reva host among them (default
 	  api.reva.ai), are variables set before the include: see README.md, "Settings".
+
+	  On the first call of a turn the user comes from the user's JWT (reva-user-header,
+	  reva-user-claim). When that JWT also names an agent acting for the user
+	  (reva-actor-claim, default act.sub), the agent is the subject and the user the
+	  principal. A later hop carries the transaction token, and Reva takes both from it.
 	-->
 	<!-- 1. Work out what is being called and by whom, and build the Reva request. -->
 	<set-variable name="reva-plan" value="@{
@@ -22,6 +27,8 @@
         string denyMessage = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-deny-message", "Blocked by Reva"));
         string userHeader = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-user-header", "Authorization")).Trim();
         string userClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-user-claim", "oid")).Trim();
+        string actorClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-actor-claim", "act.sub")).Trim();
+        string actorClientClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-actor-client-claim", "")).Trim();
         string groupsClaim = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-groups-claim", "")).Trim();
         string promptKey = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-prompt-key", "content")).Trim();
         string sessionKey = Convert.ToString(context.Variables.GetValueOrDefault<object>("reva-session-key", "X-Reva-Session-Id")).Trim();
@@ -42,6 +49,7 @@
         if (int.TryParse(timeoutS, out parsedTimeout) && parsedTimeout >= 1 && parsedTimeout <= 60) { timeout = parsedTimeout; }
         if (userHeader.Length == 0) { userHeader = "Authorization"; }
         if (userClaim.Length == 0) { userClaim = "oid"; }
+        if (actorClaim.Length == 0) { actorClaim = "act.sub"; }
         if (promptKey.Length == 0) { promptKey = "content"; }
 
         var settings = new JObject();
@@ -341,6 +349,36 @@
             if (cv != null && (cv.Type == JTokenType.String || cv.Type == JTokenType.Integer)) { user = cv.ToString().Trim(); }
             if (user.Length == 0) { identityProblem = "jwt claim '" + userClaim + "' is empty"; }
         }
+
+        /* The agent acting for the user, on a first call only, as the same JWT names it. First the value at the
+           actor claim: RFC 8693 puts the current actor in act and prior actors nested inside it, so the dotted path
+           act.sub reads the current one. Else the OAuth client at the actor-client claim, when one is set and it is
+           not the user; set it only on routes whose callers are all agents, because a person's own app has a client
+           too. Only the token is read, so nothing in the request body can name an agent. */
+        string agent = "";
+        if (claims != null && firstHop)
+        {
+            string[] agentClaims = new[] { actorClaim, actorClientClaim };
+            for (int ai = 0; ai < agentClaims.Length && agent.Length == 0; ai++)
+            {
+                string ac = agentClaims[ai];
+                if (ac.Length == 0) { continue; }
+                JToken av = claims[ac];
+                if (av == null && ac.Contains("."))
+                {
+                    JToken cur = claims;
+                    foreach (string part in ac.Split('.'))
+                    {
+                        cur = cur is JObject ? ((JObject)cur)[part] : null;
+                        if (cur == null) { break; }
+                    }
+                    av = cur;
+                }
+                string named = "";
+                if (av != null && (av.Type == JTokenType.String || av.Type == JTokenType.Integer)) { named = av.ToString().Trim(); }
+                if (named.Length > 0 && (ai == 0 || named != user)) { agent = named; }
+            }
+        }
         var groups = new JArray();
         if (claims != null && groupsClaim.Length > 0)
         {
@@ -550,7 +588,8 @@
         var transmission = new JObject();
         transmission["promptKey"] = promptKey;
         transmission[promptKey] = prompt;
-        transmission["role"] = firstHop ? "user" : "agent";
+        /* The speaker Reva records: the user on a first call, unless the token names an agent; every later hop is an agent. */
+        transmission["role"] = firstHop && agent.Length == 0 ? "user" : "agent";
         transmission["contentType"] = "text/plain";
         var rtg = new JObject();
         rtg["action"] = new JObject { { "name", action } };
@@ -558,7 +597,7 @@
         rtg["transmission"] = transmission;
         if (firstHop)
         {
-            rtg["subject"] = new JObject { { "type", "User" }, { "id", user } };
+            rtg["subject"] = agent.Length > 0 ? new JObject { { "type", "Agent" }, { "id", agent } } : new JObject { { "type", "User" }, { "id", user } };
             rtg["principal"] = new JObject { { "type", "User" }, { "id", user } };
             rtg["threadId"] = thread;
             rtg["session"] = new JObject { { "id", thread } };
@@ -589,6 +628,7 @@
         plan["readOutput"] = readOutput;
         plan["firstHop"] = firstHop;
         plan["user"] = user;
+        plan["agent"] = agent;
         plan["userJwt"] = jwt;
         plan["txn"] = txn;
         plan["thread"] = thread;
@@ -633,7 +673,7 @@
 						<value>@((string)((JObject)context.Variables["reva-plan"])["requestId"])</value>
 					</set-header>
 					<set-header name="User-Agent" exists-action="override">
-						<value>reva-azure-apim/2.0.0</value>
+						<value>reva-azure-apim/2.1.0</value>
 					</set-header>
 					<!-- Optional headers: "delete" leaves the header out of the request. -->
 					<set-header name="Authorization" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["userJwt"]).Length > 0 ? "override" : "delete")">

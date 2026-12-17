@@ -352,6 +352,268 @@ public static class Tests
         }), g.RtgA2a["entities"], "entities");
     }
 
+    // ---------------------------------------------------------------- the acting agent
+    //
+    // On a first call the user's JWT can also name the agent acting for the user:
+    // the outermost act.sub (reva-actor-claim), else the OAuth client where
+    // reva-actor-client-claim is set. The user stays the principal.
+
+    private const string Customer = "cust-1001";
+
+    private static JObject ActBy(string sub) => new JObject { ["act"] = new JObject { ["sub"] = sub } };
+
+    private static void IsAgentForUser(Gateway g, string agent, string what)
+    {
+        var a2a = g.RtgA2a;
+        Check.Equal(new JObject { ["type"] = "Agent", ["id"] = agent }, a2a["subject"], what + ": subject");
+        Check.Equal(new JObject { ["type"] = "User", ["id"] = Customer }, a2a["principal"], what + ": principal");
+        Check.Equal("agent", a2a["transmission"]["role"], what + ": role");
+    }
+
+    private static void IsTheUsersOwn(Gateway g, string what)
+    {
+        Check.Null(g.Refused, what + ": refused");
+        var a2a = g.RtgA2a;
+        Check.Equal(new JObject { ["type"] = "User", ["id"] = Customer }, a2a["subject"], what + ": subject");
+        Check.Equal(new JObject { ["type"] = "User", ["id"] = Customer }, a2a["principal"], what + ": principal");
+        Check.Equal("user", a2a["transmission"]["role"], what + ": role");
+    }
+
+    [Test]
+    public static void ActSubNamesTheAgentAsSubjectWithTheUserAsPrincipal()
+    {
+        var g = new Gateway("POST", Llm, Chat("hi")).User(Customer, ActBy("billing-agent")).Header("X-Reva-Session-Id", "chat-42").Allow("txn-1").Run();
+        Check.Null(g.Refused, "refused");
+        IsAgentForUser(g, "billing-agent", "act.sub");
+        Check.True(g.RtgCall.Headers["Authorization"].StartsWith("Bearer ey"), "the user's JWT still goes to Reva");
+        Check.True(!g.RtgCall.Headers.ContainsKey("Txn-Token"), "still a first call");
+        Check.Equal("chat-42", g.RtgA2a["threadId"], "thread");
+        Check.Equal("billing-agent", g.Plan["agent"], "plan");
+        Check.Equal("txn-1", g.BackendHeader("Txn-Token"), "backend token");
+        Check.Equal(1, g.Summaries.Count, "an agent's first call is the turn's first call, and is summarized");
+
+        var none = new Gateway("POST", Llm, Chat("hi")).User(Customer).Allow().Run();
+        IsTheUsersOwn(none, "a token without act");
+        Check.Equal("", none.Plan["agent"], "plan without an agent");
+    }
+
+    [Test]
+    public static void NestedActNamesTheOutermostActor()
+    {
+        var nested = new JObject { ["act"] = new JObject { ["sub"] = "agent-b", ["act"] = new JObject { ["sub"] = "agent-a" } } };
+        var g = new Gateway("POST", Llm, Chat("hi")).User(Customer, nested).Allow().Run();
+        IsAgentForUser(g, "agent-b", "nested act");
+    }
+
+    [Test]
+    public static void AnActThatNamesNoAgentLeavesTheCallTheUsers()
+    {
+        var cases = new (string, JObject)[]
+        {
+            ("act is a string", new JObject { ["act"] = "billing-agent" }),
+            ("act is a list", new JObject { ["act"] = new JArray("billing-agent") }),
+            ("act is null", new JObject { ["act"] = JValue.CreateNull() }),
+            ("act has no sub", new JObject { ["act"] = new JObject { ["iss"] = "x" } }),
+            ("sub is empty", ActBy("")),
+            ("sub is blank", ActBy("   ")),
+            ("sub is an object", new JObject { ["act"] = new JObject { ["sub"] = new JObject { ["id"] = "x" } } }),
+            ("sub is a list", new JObject { ["act"] = new JObject { ["sub"] = new JArray("x") } }),
+            ("sub is a boolean", new JObject { ["act"] = new JObject { ["sub"] = true } }),
+        };
+        foreach (var (what, claims) in cases)
+        {
+            var g = new Gateway("POST", Llm, Chat("hi")).User(Customer, claims).Allow().Run();
+            IsTheUsersOwn(g, what);
+            Check.Equal(1, g.RtgCalls.Count, what + ": evaluated once");
+        }
+    }
+
+    [Test]
+    public static void ActorClientClaimNamesTheAgentOnlyWhereSet()
+    {
+        var azp = new JObject { ["azp"] = "billing-app" };
+
+        var off = new Gateway("POST", Llm, Chat("hi")).User(Customer, azp).Allow().Run();
+        IsTheUsersOwn(off, "azp is ignored while reva-actor-client-claim is unset");
+
+        var blank = new Gateway("POST", Llm, Chat("hi")).User(Customer, azp).Set("reva-actor-client-claim", "  ").Allow().Run();
+        IsTheUsersOwn(blank, "a blank setting is unset");
+
+        var on = new Gateway("POST", Llm, Chat("hi")).User(Customer, azp).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsAgentForUser(on, "billing-app", "reva-actor-client-claim = azp");
+
+        var clientId = new Gateway("POST", Llm, Chat("hi")).User(Customer, new JObject { ["client_id"] = "svc-7" }).Set("reva-actor-client-claim", "client_id").Allow().Run();
+        IsAgentForUser(clientId, "svc-7", "reva-actor-client-claim = client_id");
+
+        var isTheUser = new Gateway("POST", Llm, Chat("hi")).User(Customer, new JObject { ["azp"] = Customer }).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(isTheUser, "the client is the user");
+
+        var both = new Gateway("POST", Llm, Chat("hi")).User(Customer, new JObject { ["azp"] = "billing-app", ["act"] = new JObject { ["sub"] = "billing-agent" } })
+            .Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsAgentForUser(both, "billing-agent", "act wins over the client");
+
+        var neither = new Gateway("POST", Llm, Chat("hi")).User(Customer).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(neither, "neither act nor azp");
+
+        foreach (var value in new JToken[] { "", "  ", new JObject { ["id"] = "x" }, new JArray("x"), true })
+        {
+            var g = new Gateway("POST", Llm, Chat("hi")).User(Customer, new JObject { ["azp"] = value }).Set("reva-actor-client-claim", "azp").Allow().Run();
+            IsTheUsersOwn(g, "azp is " + value.ToString(Newtonsoft.Json.Formatting.None));
+        }
+    }
+
+    [Test]
+    public static void ActorClaimCanBeChangedLikeTheUserClaim()
+    {
+        var claims = new JObject { ["agent"] = new JObject { ["id"] = "custom-agent" }, ["act"] = new JObject { ["sub"] = "ignored" } };
+        var path = new Gateway("POST", Llm, Chat("hi")).User(Customer, claims).Set("reva-actor-claim", "agent.id").Allow().Run();
+        IsAgentForUser(path, "custom-agent", "dotted path");
+
+        var flatAndNested = new JObject { ["agent.id"] = "flat", ["agent"] = new JObject { ["id"] = "nested" } };
+        var exact = new Gateway("POST", Llm, Chat("hi")).User(Customer, flatAndNested).Set("reva-actor-claim", "agent.id").Allow().Run();
+        IsAgentForUser(exact, "flat", "an exact key wins over a path");
+
+        var missing = new Gateway("POST", Llm, Chat("hi")).User(Customer, ActBy("billing-agent")).Set("reva-actor-claim", "agent.id").Allow().Run();
+        IsTheUsersOwn(missing, "the configured claim is the only one read");
+
+        var blank = new Gateway("POST", Llm, Chat("hi")).User(Customer, ActBy("billing-agent")).Set("reva-actor-claim", "  ").Allow().Run();
+        IsAgentForUser(blank, "billing-agent", "a blank setting is the default");
+
+        var number = new Gateway("POST", Llm, Chat("hi")).User(Customer, new JObject { ["act"] = new JObject { ["sub"] = 4711 } }).Allow().Run();
+        IsAgentForUser(number, "4711", "a whole number is read as text, as the user claim is");
+    }
+
+    [Test]
+    public static void TheAgentIsReadFromTheUserJwtHeader()
+    {
+        var g = new Gateway("POST", Llm, Chat("hi"))
+            .Header("Authorization", "Bearer apim-subscription-key")
+            .User(Customer, ActBy("billing-agent"), header: "X-User-Token")
+            .Set("reva-user-header", "X-User-Token")
+            .Allow().Run();
+        IsAgentForUser(g, "billing-agent", "act in the configured header");
+
+        var elsewhere = new Gateway("POST", Llm, Chat("hi"))
+            .Header("X-User-Token", "Bearer " + Gateway.Jwt(Customer, ActBy("not-this-one")))
+            .User(Customer, null)
+            .Allow().Run();
+        IsTheUsersOwn(elsewhere, "act in a header that is not the user header");
+    }
+
+    [Test]
+    public static void AnAgentIsNamedOnEveryKindOfCall()
+    {
+        var token = ActBy("billing-agent");
+
+        var model = new Gateway("POST", Llm, Chat("hi")).User(Customer, token).Allow().Run();
+        Check.Equal("invokeModel", model.RtgA2a["action"]["name"], "model action");
+        IsAgentForUser(model, "billing-agent", "model call");
+
+        var responses = new Gateway("POST", "https://apim.example.test/openai/v1/responses", new JObject { ["model"] = "gpt-5", ["input"] = "hi" }).User(Customer, token).Allow().Run();
+        IsAgentForUser(responses, "billing-agent", "Responses API call");
+
+        var tool = new Gateway("POST", Mcp, ToolCall("get_bill", new JObject { ["month"] = "dec" })).User(Customer, token).Allow().Run();
+        Check.Equal("invokeTool", tool.RtgA2a["action"]["name"], "tool action");
+        IsAgentForUser(tool, "billing-agent", "MCP tools/call");
+
+        var parts = new JArray(new JObject { ["text"] = "pay it" });
+        var rpc = new Gateway("POST", Agent, SendMessage("message/send", parts)).User(Customer, token).Allow().Run();
+        Check.Equal("invokeAgent", rpc.RtgA2a["action"]["name"], "agent action");
+        IsAgentForUser(rpc, "billing-agent", "A2A message/send");
+
+        var stream = new Gateway("POST", Agent, SendMessage("SendStreamingMessage", parts)).User(Customer, token).Allow().Run();
+        IsAgentForUser(stream, "billing-agent", "A2A SendStreamingMessage");
+
+        var rest = new Gateway("POST", "https://apim.example.test/agents/travel/v1/message:send",
+            new JObject { ["message"] = new JObject { ["role"] = "user", ["parts"] = parts } }).User(Customer, token).Allow().Run();
+        IsAgentForUser(rest, "billing-agent", "A2A REST message:send");
+
+        var denied = new Gateway("POST", Mcp, ToolCall("get_bill", new JObject())).User(Customer, token).Deny("agents may not").Run();
+        Check.Equal(403, denied.Refused.Status, "a deny is still a deny");
+        IsAgentForUser(denied, "billing-agent", "denied MCP call");
+    }
+
+    [Test]
+    public static void GroupsStayTheUsersWhenAnAgentActs()
+    {
+        var claims = ActBy("billing-agent");
+        claims["groups"] = new JArray("g-1");
+        var g = new Gateway("POST", Llm, Chat("hi")).User(Customer, claims).Set("reva-groups-claim", "groups").Allow().Run();
+        IsAgentForUser(g, "billing-agent", "with groups");
+        Check.Equal(new JArray(new JObject
+        {
+            ["uid"] = new JObject { ["type"] = "User", ["id"] = Customer },
+            ["parents"] = new JArray(new JObject { ["type"] = "UserGroup", ["id"] = "g-1" }),
+        }), g.RtgA2a["entities"], "entities describe the user");
+    }
+
+    [Test]
+    public static void NothingInTheRequestBodyCanNameAnAgent()
+    {
+        var forged = new JObject { ["act"] = new JObject { ["sub"] = "forged" }, ["azp"] = "forged", ["client_id"] = "forged", ["subject"] = "forged", ["agent"] = "forged" };
+        var plain = new JObject { ["sub"] = "cust" };
+
+        // MCP: arguments, _meta and the other params. The actor-client claim is on, so a body that could
+        // name an agent through the client would be caught too.
+        var args = new JObject { ["act"] = new JObject { ["sub"] = "forged" }, ["act.sub"] = "forged", ["azp"] = "forged", ["agent"] = "forged" };
+        var tool = ToolCall("get_bill", args, 1, new JObject { ["_meta"] = forged, ["act"] = new JObject { ["sub"] = "forged" }, ["agent"] = "forged" });
+        var mcp = new Gateway("POST", Mcp, tool).User(Customer).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(mcp, "forged MCP arguments, _meta and params");
+
+        // A2A: request metadata, message metadata, part metadata and the message itself.
+        var parts = new JArray(new JObject { ["text"] = "hi", ["metadata"] = forged });
+        var send = SendMessage("message/send", parts, forged);
+        send["params"]["message"]["metadata"] = forged;
+        send["params"]["message"]["act"] = new JObject { ["sub"] = "forged" };
+        send["params"]["act"] = new JObject { ["sub"] = "forged" };
+        var a2a = new Gateway("POST", Agent, send).User(Customer).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(a2a, "forged A2A metadata");
+
+        var restBody = new JObject
+        {
+            ["message"] = new JObject { ["role"] = "user", ["parts"] = parts, ["metadata"] = forged },
+            ["metadata"] = forged,
+            ["act"] = new JObject { ["sub"] = "forged" },
+        };
+        var rest = new Gateway("POST", "https://apim.example.test/agents/travel/v1/message:send", restBody).User(Customer).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(rest, "forged A2A REST body");
+
+        // A model call: metadata, call settings and top-level fields.
+        var model = Chat("hi");
+        model["metadata"] = forged;
+        model["act"] = new JObject { ["sub"] = "forged" };
+        model["azp"] = "forged";
+        model["user"] = "forged";
+        var llm = new Gateway("POST", Llm, model).User(Customer).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsTheUsersOwn(llm, "forged model call body");
+
+        // Where the token does name an agent, the body cannot change which one.
+        var named = ToolCall("get_bill", args, 1, new JObject { ["_meta"] = forged });
+        var real = new Gateway("POST", Mcp, named).User(Customer, ActBy("billing-agent")).Set("reva-actor-client-claim", "azp").Allow().Run();
+        IsAgentForUser(real, "billing-agent", "the token's agent, whatever the body says");
+
+        // A body path chosen as the session key sets the thread and nothing else.
+        var viaSession = new Gateway("POST", Mcp, ToolCall("get_bill", new JObject { ["act"] = new JObject { ["sub"] = "forged" } })).User(Customer)
+            .Set("reva-session-key", "params.arguments.act.sub").Allow().Run();
+        IsTheUsersOwn(viaSession, "a body path used as the session key");
+        Check.Equal("forged", viaSession.RtgA2a["threadId"], "the body value is the thread");
+    }
+
+    [Test]
+    public static void AnActorCannotStandInForAMissingUser()
+    {
+        var g = new Gateway("POST", Llm, Chat("hi")).User(null, ActBy("billing-agent")).Run();
+        Check.Equal(401, g.Refused.Status, "status");
+        Check.Equal("jwt claim 'oid' is empty", g.Refused.Json["reason"], "reason");
+        Check.Equal(0, g.RtgCalls.Count, "Reva not asked");
+
+        var client = new Gateway("POST", Llm, Chat("hi")).User(null, new JObject { ["azp"] = "billing-app" }).Set("reva-actor-client-claim", "azp").Run();
+        Check.Equal(401, client.Refused.Status, "an OAuth client alone is not a user");
+
+        var noJwt = new Gateway("POST", Llm, Chat("hi")).Run();
+        Check.Equal(401, noJwt.Refused.Status, "no JWT");
+    }
+
     [Test]
     public static void LaterHopCarriesTheTransactionTokenOnly()
     {
@@ -378,6 +640,15 @@ public static class Tests
         var withJwt = new Gateway("POST", Mcp, ToolCall("lookup", new JObject())).Header("X-REVA-TOKEN", "txn-prev").User().Allow().Run();
         Check.True(withJwt.RtgCall.Headers.ContainsKey("Authorization"), "user JWT still sent when present");
         Check.Equal("txn-prev", withJwt.RtgCall.Headers["Txn-Token"], "X-REVA-TOKEN accepted");
+
+        // A JWT that names an agent changes nothing on a later hop: Reva takes the agent from the transaction token.
+        var withAct = new Gateway("POST", Mcp, ToolCall("lookup", new JObject())).Header("Txn-Token", "txn-prev")
+            .User(Customer, ActBy("billing-agent")).Set("reva-actor-client-claim", "azp").Allow().Run();
+        Check.Null(withAct.Refused, "later hop with act refused");
+        Check.Null(withAct.RtgA2a["subject"], "no subject on a later hop, even when the JWT has act");
+        Check.Null(withAct.RtgA2a["principal"], "no principal on a later hop, even when the JWT has act");
+        Check.Equal("agent", withAct.RtgA2a["transmission"]["role"], "role on a later hop");
+        Check.Equal("", withAct.Plan["agent"], "no agent read on a later hop");
 
         var draft = new Gateway("POST", Mcp, ToolCall("lookup", new JObject())).Header("Txn-Token", "txn-draft").Allow().Run();
         Check.Null(draft.Refused, "Txn-Token alone is a later hop");

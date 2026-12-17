@@ -1,4 +1,4 @@
-// Reva AI Runtime Authorization for Azure API Management, version 2.0.0.
+// Reva AI Runtime Authorization for Azure API Management, version 2.1.0.
 //
 // Adds the reva-auth-token named value and the two policy fragments to an existing
 // API Management instance (classic or v2 tier). It does not change any policy:
@@ -58,7 +58,7 @@ resource authorizeFragment 'Microsoft.ApiManagement/service/policyFragments@2024
   parent: apim
   name: 'reva-authorize'
   properties: {
-    description: 'Reva AI Runtime Authorization 2.0.0: asks Reva whether an LLM, MCP tools/call or A2A call may go through. Include in <inbound>.'
+    description: 'Reva AI Runtime Authorization 2.1.0: asks Reva whether an LLM, MCP tools/call or A2A call may go through. Include in <inbound>.'
     format: 'rawxml'
     value: loadTextContent('../policy/reva-authorize.xml')
   }
@@ -71,7 +71,7 @@ resource summarizeFragment 'Microsoft.ApiManagement/service/policyFragments@2024
   parent: apim
   name: 'reva-summarize'
   properties: {
-    description: 'Reva AI Runtime Authorization 2.0.0: returns the transaction token to the caller and tells Reva a turn is complete. Include in <outbound>.'
+    description: 'Reva AI Runtime Authorization 2.1.0: returns the transaction token to the caller and tells Reva a turn is complete. Include in <outbound>.'
     format: 'rawxml'
     value: loadTextContent('../policy/reva-summarize.xml')
   }

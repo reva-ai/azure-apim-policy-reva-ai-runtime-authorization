@@ -91,6 +91,12 @@ evaluated. A JSON-RPC batch that contains a call above is refused. The backend i
 the API's service URL as `scheme://host[:port]`; set `reva-endpoint` when that is
 not how Reva knows the server.
 
+The subject of a first call is the user the JWT names, or the agent acting for
+the user when the JWT names one, with the user as the principal (see
+[Who the call is evaluated as](#who-the-call-is-evaluated-as)). That holds for a
+model, an MCP and an A2A call alike. A later hop sends neither subject nor
+principal: Reva takes both from the transaction token.
+
 Name/value pairs from the body are sent as `context` so a policy can match them:
 an MCP call's `arguments`, `_meta` and other `params`; an A2A request's, message's
 and parts' `metadata`; a model call's `metadata` and call settings
@@ -103,17 +109,79 @@ context, the call is evaluated once more without it.
 
 | Header | When | |
 |---|---|---|
-| `Authorization: Bearer <user JWT>` | first call of a turn | Names the user: claim `reva-user-claim`, default `oid`. **The policy decodes the JWT but does not verify it** — validate it first with `validate-jwt` or `validate-azure-ad-token`. A first call without one is refused with `401`. |
-| `Txn-Token: <token>` | later calls of a turn | The token Reva issued for the call before. The legacy names `X-Transaction-Token` and `X-REVA-TOKEN` are read too, in that order, after `Txn-Token`. |
+| `Authorization: Bearer <user JWT>` | first call of a turn | Names the user: claim `reva-user-claim`, default `oid`. Names the agent acting for the user too, when it carries one: claim `reva-actor-claim`, default `act.sub` (see [Who the call is evaluated as](#who-the-call-is-evaluated-as)). **The policy decodes the JWT but does not verify it, or the agent it names** — validate it first with `validate-jwt` or `validate-azure-ad-token`. A first call without one is refused with `401`. |
+| `Txn-Token: <token>` | every call after the first | The token that arrived on the request you are handling, exactly as received, on every call you make while handling it, however many calls that is (see [Which token to send](#which-token-to-send)). The legacy names `X-Transaction-Token` and `X-REVA-TOKEN` are read too, in that order, after `Txn-Token`. |
 | `traceparent` | every call of a turn | W3C trace context; one trace per turn. Minted when missing or invalid. |
 | `X-Reva-Session-Id: <chat id>` | first call of a turn | The chat thread, so Reva can attach earlier turns. Without it the trace id is used. |
 | `X-Reva-Approval-Token` | retry after an approval | Sent to Reva, removed before the backend. |
 
-On an allow the backend receives `Txn-Token` and `X-REVA-TOKEN` (the token Reva
-issued, for the agent to send on its next calls) and `traceparent`. When
-`reva-summarize` is included, the caller also gets `Txn-Token` and `X-REVA-TOKEN`
-on the response, so an agent whose call went to a model or an MCP server, which
-never sees the token, can carry it on.
+On an allow the backend receives `Txn-Token` and `X-REVA-TOKEN` (a token Reva
+issued for the backend) and `traceparent`. When `reva-summarize` is included, the
+caller also gets `Txn-Token` and `X-REVA-TOKEN` on the response. That token is
+issued for the service the call went to, not for the caller, so the caller does
+not send it on its next call.
+
+### Who the call is evaluated as
+
+On a first call the user comes from the JWT (`reva-user-claim`). When the same
+token names an agent acting for the user, the call is the agent's: the agent is
+the subject and the user is the principal, and Reva records the call as the
+agent's (`transmission.role` `agent`) rather than the user's. A token that names
+no agent is evaluated as the user's own call: the user is both subject and
+principal.
+
+An OAuth token exchange token (RFC 8693) names both: the user in the claim
+`reva-user-claim` reads, and the agent in `act`. `reva-actor-claim` (default
+`act.sub`) reads the agent. For a token whose user claim is `cust-1001` and whose
+`act` is `{ "sub": "billing-agent" }`, the call is evaluated as the agent
+`billing-agent` acting for the user `cust-1001`, so a Reva policy can treat a
+customer and that customer's agent differently. When `act` is nested, the dotted
+path reads the outermost one: it is the current actor, and the ones inside it are
+prior actors. If `act` is not an object, or has no `sub` that is a non-empty
+string or a whole number, the token names no agent.
+
+If your sign-in names the agent only by its OAuth client, set
+`reva-actor-client-claim` to `azp` or `client_id`. Its value then names the agent
+when the token has no `act`, unless it equals the user. Set it only on a route
+whose callers are all agents: a person's own app has an OAuth client too, and
+every call from it would be taken for an agent's.
+
+The policy reads the agent from the JWT and nowhere else, so nothing in the
+request body (an MCP call's arguments or `_meta`, an A2A message's metadata) can
+name one. It does not verify who the agent is, any more than it verifies the
+user: validate the token first with `validate-jwt` or `validate-azure-ad-token`,
+so the claims are the ones your sign-in issued. Register the agent in Reva under
+the id the token carries, so a Reva policy can match it. Only a first call is read
+this way. A later hop carries `Txn-Token`, Reva takes the agent and the user from
+it, and the policy sends neither, even when the call also carries a JWT with
+`act`.
+
+### Which token to send
+
+An agent sends the `Txn-Token` that arrived on the request it is handling, and it
+sends that same token on every call it makes while handling that request: a
+model call, an MCP call, a call to another agent, in any order and in any number.
+For example, agent A receives token A, then calls a model, an MCP server and
+agent B:
+
+```
+agent A  ->  model        Txn-Token: <token A>    (from the request A received)
+agent A  ->  MCP server   Txn-Token: <token A>    (the same token again)
+agent A  ->  agent B      Txn-Token: <token A>    (the same token again)
+agent B  ->  model        Txn-Token: <token B>    (from the request B received)
+```
+
+On each allow the backend receives a token issued for it, so agent B receives
+token B and sends it on its own calls. Agent A never sends token B.
+
+Don't read the token from a response and send it on the next call. Reva takes the
+calling agent from the token, so a token issued for the model makes the next call
+look as if the model made it: Reva records the model as the caller, and the
+trace shows the hops as unconnected.
+
+The token is short-lived, and Reva sets the lifetime for your deployment. One
+token serves all of an agent's calls for a request, so the lifetime has to cover
+the whole time the agent spends on it.
 
 ## Settings
 
@@ -135,6 +203,8 @@ so one API can differ from the rest.
 | `reva-deny-message` | `Blocked by Reva` | `message` of a refusal. |
 | `reva-user-header` | `Authorization` | Header holding the user's JWT, when the caller's own credential uses `Authorization`. `Bearer ` is optional. |
 | `reva-user-claim` | `oid` | Claim naming the user. An exact key first, then a dotted path (`realm_access.user`). |
+| `reva-actor-claim` | `act.sub` | Claim, in the same JWT, naming the agent acting for the user on a first call. An exact key first, then a dotted path; with the default, the outermost `act` of an OAuth token exchange token. A token with no value there names no agent. |
+| `reva-actor-client-claim` | none | Claim holding the OAuth client (`azp`, `client_id`) that names the agent when the token has no value at `reva-actor-claim`, unless it equals the user. Set it only on a route whose callers are all agents. |
 | `reva-groups-claim` | none | Claim with the user's groups, sent as `UserGroup` parents. |
 | `reva-session-key` | `X-Reva-Session-Id` | Header, else body field or dotted path (`params.message.contextId`), holding the chat id. |
 | `reva-prompt-key` | `content` | Key the prompt is sent under. |
