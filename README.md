@@ -202,7 +202,7 @@ so one API can differ from the rest.
 | `reva-deny-status` | `403` | Status of a refusal (100–599). |
 | `reva-deny-message` | `Blocked by Reva` | `message` of a refusal. |
 | `reva-user-header` | `Authorization` | Header holding the user's JWT, when the caller's own credential uses `Authorization`. `Bearer ` is optional. |
-| `reva-user-claim` | `oid` | Claim naming the user. An exact key first, then a dotted path (`realm_access.user`). |
+| `reva-user-claim` | `oid` | Claim naming the user. An exact key first, then a dotted path (`realm_access.user`). Always sent to Reva as `X-Principal-Claim` (`oid` included) with the user's JWT, so Reva reads the same claim and stores that user in the transaction token that later hops carry. Reva reads the claim by its exact name, so use an exact claim name, not a dotted path. |
 | `reva-actor-claim` | `act.sub` | Claim, in the same JWT, naming the agent acting for the user on a first call. An exact key first, then a dotted path; with the default, the outermost `act` of an OAuth token exchange token. A token with no value there names no agent. |
 | `reva-actor-client-claim` | none | Claim holding the OAuth client (`azp`, `client_id`) that names the agent when the token has no value at `reva-actor-claim`, unless it equals the user. Set it only on a route whose callers are all agents. |
 | `reva-groups-claim` | none | Claim with the user's groups, sent as `UserGroup` parents. |

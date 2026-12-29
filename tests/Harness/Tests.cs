@@ -60,6 +60,7 @@ public static class Tests
         Check.Equal("req-abc", call.Headers["x-ms-correlation-id"], "correlation id");
         Check.Equal("chat-42", call.Headers["X-Reva-Thread-Id"], "thread header");
         Check.True(call.Headers["Authorization"].StartsWith("Bearer ey"), "user JWT forwarded");
+        Check.Equal("oid", call.Headers["X-Principal-Claim"], "claim Reva reads the user from, sent with the JWT");
         Check.True(!call.Headers.ContainsKey("Txn-Token"), "no transaction token on the first hop");
         Check.True(!call.Headers.ContainsKey("X-Reva-Approval-Token"), "no approval token");
         Check.Equal(5, call.Timeout, "timeout");
@@ -334,6 +335,7 @@ public static class Tests
             .Allow().Run();
         Check.Equal("alice", g.RtgA2a["subject"]["id"], "dotted claim");
         Check.True(g.RtgCall.Headers["Authorization"].StartsWith("Bearer ey"), "the user JWT is what goes to Reva");
+        Check.Equal("realm.user", g.RtgCall.Headers["X-Principal-Claim"], "the configured claim goes to Reva");
 
         var exact = new Gateway("POST", Llm, Chat("hi")).User("u", claims).Set("reva-user-claim", "preferred_username").Allow().Run();
         Check.Equal("alice@contoso.test", exact.RtgA2a["subject"]["id"], "exact claim");
