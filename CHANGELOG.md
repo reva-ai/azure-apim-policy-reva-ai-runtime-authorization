@@ -1,5 +1,16 @@
 # Changelog
 
+## 2.1.1
+
+- Sends `X-Principal-Claim` to Reva on every call that carries the user's JWT.
+  Its value is `reva-user-claim` (default `oid`), so Reva reads the user from the
+  same claim the policy is set to and stores that user in the transaction token
+  that later hops carry. Reva does not trust a principal in the request body, so
+  before this a non-default claim never reached it. No header is sent when the
+  call has no user JWT. Reva reads the claim by its exact name: a dotted path such
+  as `realm_access.user` is not supported by Reva, and a call using one is
+  denied.
+
 ## 2.1.0
 
 - Names the agent acting for the user on the first call of a turn. When the

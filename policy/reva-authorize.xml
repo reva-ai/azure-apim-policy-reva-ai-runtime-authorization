@@ -1,7 +1,7 @@
 <fragment>
 	<!--
 	  Reva AI Runtime Authorization for Azure API Management - inbound fragment.
-	  Fragment id: reva-authorize. Version 2.1.0.
+	  Fragment id: reva-authorize. Version 2.1.1.
 
 	  Include it in the <inbound> section, after authentication:
 	      <include-fragment fragment-id="reva-authorize" />
@@ -630,6 +630,7 @@
         plan["user"] = user;
         plan["agent"] = agent;
         plan["userJwt"] = jwt;
+        plan["userClaim"] = userClaim;
         plan["txn"] = txn;
         plan["thread"] = thread;
         plan["approval"] = approval;
@@ -673,11 +674,15 @@
 						<value>@((string)((JObject)context.Variables["reva-plan"])["requestId"])</value>
 					</set-header>
 					<set-header name="User-Agent" exists-action="override">
-						<value>reva-azure-apim/2.1.0</value>
+						<value>reva-azure-apim/2.1.1</value>
 					</set-header>
 					<!-- Optional headers: "delete" leaves the header out of the request. -->
 					<set-header name="Authorization" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["userJwt"]).Length > 0 ? "override" : "delete")">
 						<value>@("Bearer " + (string)((JObject)context.Variables["reva-plan"])["userJwt"])</value>
+					</set-header>
+					<!-- Tells Reva which claim of the user's JWT names the user; Reva reads the user from the JWT, not the body. -->
+					<set-header name="X-Principal-Claim" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["userJwt"]).Length > 0 ? "override" : "delete")">
+						<value>@((string)((JObject)context.Variables["reva-plan"])["userClaim"])</value>
 					</set-header>
 					<set-header name="Txn-Token" exists-action="@(((string)((JObject)context.Variables["reva-plan"])["txn"]).Length > 0 ? "override" : "delete")">
 						<value>@((string)((JObject)context.Variables["reva-plan"])["txn"])</value>
